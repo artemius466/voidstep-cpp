@@ -22,13 +22,14 @@ public:
     Renderer& operator=(const Renderer&) = delete;
 
     void draw(const Course& course, View view, int horizontalFov, bool lowRes, Theme theme,
-              std::optional<AtmosphereBlend> blend = std::nullopt);
+              std::optional<AtmosphereBlend> blend = std::nullopt, float dissolve = 0);
     void clearCourse();
 
 private:
     void updateChunks(const Course& course, Theme theme);
     void drawScene(const Course& course, View view, float verticalFov, int width, int height,
-                   int pixelWidth, int pixelHeight, const std::optional<AtmosphereBlend>& blend);
+                   int pixelWidth, int pixelHeight, const std::optional<AtmosphereBlend>& blend,
+                   float dissolve);
 
     Material world_{};
     Texture2D atlas_{};
@@ -36,6 +37,7 @@ private:
     Shader film_{};
     int fogColors_ = -1;
     int fogDensity_ = -1;
+    int dissolve_ = -1;
     int skyColors_ = -1;
     int skyView_ = -1;
     int skyResolution_ = -1;

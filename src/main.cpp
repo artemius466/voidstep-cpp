@@ -25,7 +25,6 @@ constexpr Color Paper{239, 241, 228, 255};
 constexpr Color Acid{219, 239, 105, 255};
 constexpr Color Shadow{8, 12, 7, 255};
 constexpr std::array TourThemes{Theme::Acid, Theme::Panelka, Theme::Aztec, Theme::Neon};
-constexpr int TourLength = TourStageLength * static_cast<int>(TourThemes.size());
 
 enum class Screen { Main, Play, Singleplayer, FreeRoam, Running, Paused, Finished };
 enum class Action { None, Play, Singleplayer, FreeRoam, Main, Back, Start, StartTour, Resume, Restart, Settings, Done, Quit };
@@ -321,9 +320,8 @@ public:
                 const auto theme = screen_ == Screen::FreeRoam ? prefs_.theme : Theme::Acid;
                 renderer_.draw(preview_, previewCamera(preview_, previewTime_), prefs_.fov, prefs_.lowRes, theme);
             } else {
-                const auto theme = isTour() ? TourThemes[tourStage_] : prefs_.theme;
                 renderer_.draw(*course_, runner_.camera(cameraKick_), prefs_.fov, prefs_.lowRes,
-                               theme, flightAtmosphere());
+                               runTheme(), flightAtmosphere(), runner_.courseDissolve());
             }
 
             auto action = Action::None;
@@ -340,20 +338,28 @@ public:
 private:
     bool isMenu() const { return screen_ <= Screen::FreeRoam; }
     bool isTour() const { return mode_ == GameMode::WorldTour; }
+    Theme runTheme() const { return isTour() ? TourThemes[tourStage_] : prefs_.theme; }
+
+    int stageStart() const {
+        return isTour() ? static_cast<int>(tourStage_) * TourStageLength : 0;
+    }
 
     int distance() const {
-        return (isTour() ? static_cast<int>(tourStage_) * TourStageLength : 0)
-            + static_cast<int>(runner_.bestDistance());
+        return stageStart() + static_cast<int>(runner_.bestDistance());
     }
 
     int& record() { return isTour() ? prefs_.tourBest : prefs_.best[recordIndex_]; }
 
     std::optional<AtmosphereBlend> flightAtmosphere() const {
-        const auto progress = runner_.flightProgress();
+        const auto flight = runner_.flightProgress();
+        const auto progress = flight ? flight : runner_.respawnProgress();
         if (!progress) return std::nullopt;
+        const float haze = smoothRamp(0.26, 0.48, *progress) * (1 - smoothRamp(0.54, 0.74, *progress));
+        if (!flight) {
+            return AtmosphereBlend{respawnTheme_, runTheme(), smoothRamp(0.50, 0.74, *progress), haze};
+        }
         const auto from = *progress >= 0.5 ? tourStage_ - 1 : tourStage_;
         const float amount = smoothRamp(0.10, 0.50, *progress);
-        const float haze = smoothRamp(0.26, 0.48, *progress) * (1 - smoothRamp(0.54, 0.74, *progress));
         return AtmosphereBlend{TourThemes[from], TourThemes[from + 1], amount, haze};
     }
 
@@ -387,8 +393,12 @@ private:
         renderer_.clearCourse();
         mode_ = mode;
         tourStage_ = 0;
-        if (isTour()) course_.emplace(seeds_(), CourseLayout::TourStage);
-        else course_.emplace(seeds_(), prefs_.map);
+        if (isTour()) {
+            for (auto& seed : tourSeeds_) seed = seeds_();
+            course_.emplace(tourSeeds_.front(), CourseLayout::TourStage);
+        } else {
+            course_.emplace(seeds_(), prefs_.map);
+        }
         recordIndex_ = prefs_.map.recordIndex();
         runner_ = Runner{};
         cameraKick_ = 0;
@@ -400,6 +410,28 @@ private:
         runner_.clearJump();
         setScreen(next);
         EnableCursor();
+    }
+
+    void openTourStage(std::size_t stage) {
+        tourStage_ = stage;
+        renderer_.clearCourse();
+        course_.emplace(tourSeeds_[stage], CourseLayout::TourStage);
+    }
+
+    void beginRespawn(bool obstacleHit) {
+        keepRecord();
+        respawnTarget_ = std::max(0.0, stageStart() + runner_.position() - RespawnDistance);
+        respawnTheme_ = runTheme();
+        runner_.beginRespawn(obstacleHit);
+        cameraKick_ = 0;
+    }
+
+    void respawn() {
+        if (isTour()) {
+            const auto stage = static_cast<std::size_t>(respawnTarget_ / TourStageLength);
+            if (stage != tourStage_) openTourStage(stage);
+        }
+        runner_.respawnAt(*course_, respawnTarget_ - stageStart());
     }
 
     void perform(Action action) {
@@ -471,19 +503,17 @@ private:
             accumulator_ -= FixedStep;
             const auto event = runner_.step(*course_, FixedStep, forward, strafe, IsKeyDown(KEY_SPACE));
             if (event == RunEvent::Obstacle || event == RunEvent::Fall) {
-                endReason_ = event == RunEvent::Fall ? "MISSED A LANDING" : "OBSTACLE HIT";
-                leaveRun(Screen::Finished);
+                beginRespawn(event == RunEvent::Obstacle);
             } else if (event == RunEvent::LaunchPad) {
                 if (tourStage_ + 1 < TourThemes.size()) {
                     runner_.launch();
                 } else {
-                    endReason_ = "TOUR COMPLETE";
                     leaveRun(Screen::Finished);
                 }
             } else if (event == RunEvent::NextStage) {
-                ++tourStage_;
-                renderer_.clearCourse();
-                course_.emplace(seeds_(), CourseLayout::TourStage);
+                openTourStage(tourStage_ + 1);
+            } else if (event == RunEvent::Respawn) {
+                respawn();
             } else if (event == RunEvent::Land) {
                 cameraKick_ = 0.07 + std::min(1.0, runner_.speed() / (StartSpeed * 2)) * 0.055;
             }
@@ -518,7 +548,7 @@ private:
         const auto* chain = TextFormat("HOP CHAIN %02d", runner_.chain());
         ui_.label(chain, center - ui_.width(chain, 11) / 2, 73, 11, Muted);
         if (isTour()) {
-            const auto blend = flightAtmosphere();
+            const auto blend = runner_.flightProgress() ? flightAtmosphere() : std::nullopt;
             const auto* stage = blend ? TextFormat("%s  >  %s", themeName(blend->from), themeName(blend->to))
                 : TextFormat("%s  %d/%d  |  %d/%d M", themeName(TourThemes[tourStage_]),
                              static_cast<int>(tourStage_ + 1), static_cast<int>(TourThemes.size()),
@@ -593,14 +623,13 @@ private:
             case Screen::Finished: {
                 ui_.begin(3);
                 const bool paused = screen_ == Screen::Paused;
-                ui_.heading(paused ? "PAUSED" : endReason_, x, center - 131, 54);
+                ui_.heading(paused ? "PAUSED" : "TOUR COMPLETE", x, center - 131, 54);
                 if (!paused) {
                     ui_.label(TextFormat("%d m traveled   |   Longest chain %d",
                                          distance(), runner_.longestChain()),
                               x, center - 65, 14, Muted);
                 }
-                const bool completedTour = isTour() && distance() == TourLength;
-                const auto* primaryLabel = paused ? "Resume" : completedTour ? "Run again" : "Try again";
+                const auto* primaryLabel = paused ? "Resume" : "Run again";
                 if (button(center - 35, primaryLabel, true)) {
                     action = paused ? Action::Resume : Action::Restart;
                 }
@@ -674,7 +703,9 @@ private:
     std::mt19937 seeds_{std::random_device{}()};
     Screen screen_ = Screen::Main;
     GameMode mode_ = GameMode::FreeRoam;
-    const char* endReason_ = "";
+    std::array<std::uint32_t, TourThemes.size()> tourSeeds_{};
+    Theme respawnTheme_ = Theme::Acid;
+    double respawnTarget_ = 0;
     double previewTime_ = 0, accumulator_ = 0, cameraKick_ = 0;
     int recordIndex_ = 0;
     std::size_t tourStage_ = 0;

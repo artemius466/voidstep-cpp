@@ -15,19 +15,24 @@ namespace {
 
 constexpr auto WorldVertex = R"glsl(#version 330
     in vec3 vertexPosition;
+    in vec3 vertexNormal;
     in vec2 vertexTexCoord;
     in vec2 vertexTexCoord2;
     in vec4 vertexColor;
     uniform mat4 mvp;
     out vec2 uv;
     out vec3 tint;
+    out vec3 trackPosition;
     out float depth;
     flat out float tile;
+    flat out uint objectId;
 
     void main() {
         gl_Position = mvp * vec4(vertexPosition, 1.0);
         uv = vertexTexCoord;
         tile = vertexTexCoord2.x;
+        objectId = uint(round(vertexColor.a * 255.0));
+        trackPosition = vertexNormal;
         tint = vertexColor.rgb * vertexTexCoord2.y;
         depth = gl_Position.w;
     }
@@ -37,13 +42,26 @@ constexpr auto WorldFragment = R"glsl(#version 330
     uniform sampler2D texture0;
     uniform vec3 fogColors[2];
     uniform float fogDensity;
+    uniform float dissolve;
     in vec2 uv;
     in vec3 tint;
+    in vec3 trackPosition;
     in float depth;
     flat in float tile;
+    flat in uint objectId;
     out vec4 finalColor;
 
     void main() {
+        if (dissolve > 0.0 && objectId != 0u) {
+            if (dissolve >= 1.0) discard;
+            // Use five texels of a standard 32-texel, two-unit tile.
+            uvec3 cell = uvec3(ivec3(floor(trackPosition / 0.3125 + 0.37)));
+            uint hash = cell.x * 1597334677u ^ cell.y * 3812015801u ^ cell.z * 2798796415u
+                      ^ objectId * 3266489917u;
+            hash = (hash ^ (hash >> 16u)) * 2246822519u;
+            hash ^= hash >> 13u;
+            if (float(hash & 65535u) / 65536.0 < dissolve) discard;
+        }
         vec2 texel = floor(fract(uv) * 32.0) + 0.5;
         vec2 tileOrigin = vec2(mod(tile, 8.0), floor(tile / 8.0)) * 32.0;
         vec2 atlas = (tileOrigin + texel) / vec2(256.0, 64.0);
@@ -282,14 +300,18 @@ struct Point {
 
 class MeshBuilder {
 public:
-    explicit MeshBuilder(const Segment& segment) : segment_(&segment) {}
+    explicit MeshBuilder(const Segment& segment)
+        : segment_(&segment),
+          objectId_(static_cast<unsigned char>(1u + static_cast<unsigned>(segment.id) * 41u % 253u)) {}
     void useWorldAxes() { segment_ = nullptr; }
+    void nextObject() { ++objectId_; }
+    void beginScenery() { objectId_ = 0; }
 
     void face(std::initializer_list<Point> points, Tint tint, Tile tile,
               float u = 1, float v = 1, float shade = 1) {
         constexpr int indices[] = {0, 1, 2, 0, 2, 3};
         const Vector2 uv[] = {{0, 0}, {u, 0}, {u, v}, {0, v}};
-        const Color color{channel(tint.r), channel(tint.g), channel(tint.b), 255};
+        const Color color{channel(tint.r), channel(tint.g), channel(tint.b), objectId_};
         const int count = points.size() == 4 ? 6 : 3;
         for (int i = 0; i < count; ++i) {
             const auto index = indices[i];
@@ -299,6 +321,9 @@ public:
             // Reflect the X axis to match raylib's right-handed camera.
             positions_.insert(positions_.end(), {static_cast<float>(-x), static_cast<float>(point.y),
                                                  static_cast<float>(z)});
+            trackPositions_.insert(trackPositions_.end(), {static_cast<float>(point.x),
+                                                           static_cast<float>(point.y),
+                                                           static_cast<float>(point.z)});
             uvs_.insert(uvs_.end(), {uv[index].x, uv[index].y});
             tiles_.insert(tiles_.end(), {static_cast<float>(tile), shade});
             colors_.insert(colors_.end(), {color.r, color.g, color.b, color.a});
@@ -332,6 +357,8 @@ public:
         mesh.vertexCount = static_cast<int>(positions_.size() / 3);
         mesh.triangleCount = mesh.vertexCount / 3;
         mesh.vertices = copy(positions_);
+        // The unlit shader uses the normal attribute for coordinates before the track bends.
+        mesh.normals = copy(trackPositions_);
         mesh.texcoords = copy(uvs_);
         mesh.texcoords2 = copy(tiles_);
         mesh.colors = copy(colors_);
@@ -352,7 +379,8 @@ private:
     }
 
     const Segment* segment_;
-    std::vector<float> positions_, uvs_, tiles_;
+    unsigned char objectId_;
+    std::vector<float> positions_, trackPositions_, uvs_, tiles_;
     std::vector<unsigned char> colors_;
 };
 
@@ -436,6 +464,7 @@ void buildTrack(MeshBuilder& mesh, const Segment& segment, Theme theme) {
     }
 
     for (int i = 0; i < segment.obstacleCount; ++i) {
+        mesh.nextObject();
         const auto& [x, z, w, height, depth] = segment.obstacles[i];
         const auto top = y + height;
         mesh.box(x, top - 0.10, z, w, height - 0.10, depth, style.obstacle.tint, style.obstacle.tile);
@@ -658,6 +687,7 @@ Mesh buildSegment(const Segment& segment, std::uint32_t seed, Theme theme) {
     }
     Random random(seed ^ ((static_cast<std::uint32_t>(segment.id) + 1) * 89531u));
     buildTrack(mesh, segment, theme);
+    mesh.beginScenery();
     if (theme != Theme::Acid) mesh.useWorldAxes();
     switch (theme) {
         case Theme::Acid: buildAcidScenery(mesh, segment, random); break;
@@ -677,6 +707,7 @@ Renderer::Renderer()
     world_.maps[MATERIAL_MAP_DIFFUSE].texture = atlas_;
     fogColors_ = GetShaderLocation(world_.shader, "fogColors[0]");
     fogDensity_ = GetShaderLocation(world_.shader, "fogDensity");
+    dissolve_ = GetShaderLocation(world_.shader, "dissolve");
     skyColors_ = GetShaderLocation(sky_, "skyColors[0]");
     skyView_ = GetShaderLocation(sky_, "skyView");
     skyResolution_ = GetShaderLocation(sky_, "resolution");
@@ -722,7 +753,8 @@ void Renderer::updateChunks(const Course& course, Theme theme) {
 }
 
 void Renderer::drawScene(const Course& course, View view, float verticalFov, int width, int height,
-                         int pixelWidth, int pixelHeight, const std::optional<AtmosphereBlend>& blend) {
+                         int pixelWidth, int pixelHeight, const std::optional<AtmosphereBlend>& blend,
+                         float dissolve) {
     ClearBackground(Color{30, 39, 27, 255});
     const auto atmosphere = blendAtmospheres(theme_, blend);
     const Vector2 resolution{static_cast<float>(pixelWidth), static_cast<float>(pixelHeight)};
@@ -750,6 +782,7 @@ void Renderer::drawScene(const Course& course, View view, float verticalFov, int
     rlDisableBackfaceCulling();
     SetShaderValueV(world_.shader, fogColors_, atmosphere.fog, SHADER_UNIFORM_VEC3, 2);
     SetShaderValue(world_.shader, fogDensity_, &atmosphere.density, SHADER_UNIFORM_FLOAT);
+    SetShaderValue(world_.shader, dissolve_, &dissolve, SHADER_UNIFORM_FLOAT);
     for (const auto& segment : course.segments()) {
         const auto transform = MatrixTranslate(static_cast<float>(view.x - segment.x),
                                                static_cast<float>(-view.y),
@@ -762,7 +795,7 @@ void Renderer::drawScene(const Course& course, View view, float verticalFov, int
 }
 
 void Renderer::draw(const Course& course, View view, int horizontalFov, bool lowRes, Theme theme,
-                    std::optional<AtmosphereBlend> blend) {
+                    std::optional<AtmosphereBlend> blend, float dissolve) {
     const int width = GetScreenWidth(), height = GetScreenHeight();
     const int pixelWidth = GetRenderWidth(), pixelHeight = GetRenderHeight();
     if (width <= 0 || height <= 0 || pixelWidth <= 0 || pixelHeight <= 0) return;
@@ -790,12 +823,12 @@ void Renderer::draw(const Course& course, View view, int horizontalFov, bool low
     if (lowRes_.id) {
         const auto targetWidth = lowRes_.texture.width, targetHeight = lowRes_.texture.height;
         BeginTextureMode(lowRes_);
-        drawScene(course, view, verticalFov, targetWidth, targetHeight, targetWidth, targetHeight, blend);
+        drawScene(course, view, verticalFov, targetWidth, targetHeight, targetWidth, targetHeight, blend, dissolve);
         EndTextureMode();
         DrawTexturePro(lowRes_.texture, {0, 0, static_cast<float>(targetWidth), -static_cast<float>(targetHeight)},
                        {0, 0, static_cast<float>(width), static_cast<float>(height)}, {0, 0}, 0, WHITE);
     } else {
-        drawScene(course, view, verticalFov, width, height, pixelWidth, pixelHeight, blend);
+        drawScene(course, view, verticalFov, width, height, pixelWidth, pixelHeight, blend, dissolve);
     }
 
     const Vector2 resolution{static_cast<float>(pixelWidth), static_cast<float>(pixelHeight)};

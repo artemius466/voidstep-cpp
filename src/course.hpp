@@ -17,6 +17,7 @@ inline constexpr double FixedStep = 1.0 / 120.0;
 inline constexpr std::uint32_t PreviewSeed = 194951;
 inline constexpr int TourPartLength = 500;
 inline constexpr int TourStageLength = 3 * TourPartLength;
+inline constexpr double RespawnDistance = 400;
 
 enum class CourseLayout { Endless, TourStage };
 
@@ -79,6 +80,8 @@ public:
     explicit Course(std::uint32_t seed, MapOptions options = {});
     Course(std::uint32_t seed, CourseLayout layout);
     void advance(double position);
+    const Segment& respawnDeck(double position);
+    const Segment& segmentAt(double position) const;
     Contact locate(double x, double z) const;
     std::uint32_t seed() const { return seed_; }
     const std::deque<Segment>& segments() const { return segments_; }
@@ -95,7 +98,7 @@ private:
     std::deque<Segment> segments_;
 };
 
-enum class RunEvent { None, Jump, Land, Obstacle, Fall, LaunchPad, NextStage };
+enum class RunEvent { None, Jump, Land, Obstacle, Fall, LaunchPad, NextStage, Respawn };
 
 struct View {
     double x, y, z, yaw, pitch;
@@ -107,15 +110,20 @@ public:
     double speed() const;
     View camera(double kick) const;
     void look(double horizontal, double vertical);
-    void bufferJump() { jumpBuffer_ = 0.14; }
+    void bufferJump() { if (!respawn_) jumpBuffer_ = 0.14; }
     void clearJump() { jumpBuffer_ = 0; }
     void launch();
     std::optional<double> flightProgress() const;
+    void beginRespawn(bool obstacleHit);
+    void respawnAt(Course& course, double position);
+    std::optional<double> respawnProgress() const;
+    float courseDissolve() const;
     RunEvent step(Course& course, double dt, double forward, double strafe, bool heldJump);
 
     int chain() const { return chain_; }
     int longestChain() const { return longestChain_; }
     double bestDistance() const { return bestDistance_; }
+    double position() const { return position_; }
 
 private:
     struct Flight {
@@ -123,7 +131,19 @@ private:
         double elapsed = 0;
     };
 
+    struct Respawn {
+        enum class Phase { Dissolve, Drop, Descend };
+
+        Phase phase;
+        bool obstacleHit;
+        double elapsed = 0;
+        double landingHeight = 0;
+        double landingPosition = 0;
+    };
+
     RunEvent fly(double dt);
+    RunEvent stepRespawn(const Course& course, double dt);
+    double moveRespawnAlong(const Course& course, double position);
 
     double x_ = 0, y_ = 0, z_ = 0;
     double vx_ = 0, vy_ = 0, vz_ = 0;
@@ -136,8 +156,10 @@ private:
     int chain_ = 0;
     int longestChain_ = 0;
     double bestDistance_ = 0;
+    double position_ = 0;
     double jumpBuffer_ = 0;
     std::optional<Flight> flight_;
+    std::optional<Respawn> respawn_;
 };
 
 View previewCamera(const Course& course, double time);

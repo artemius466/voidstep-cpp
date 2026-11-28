@@ -2,12 +2,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 
 namespace voidstep {
 namespace {
 
 constexpr double CourseAhead = 142;
-constexpr double CourseBehind = 42;
 constexpr double PlayerRadius = 0.29;
 constexpr double GroundAccel = 10;
 constexpr double AirAccel = 10;
@@ -18,11 +18,21 @@ constexpr double JumpSpeed = 9.25;
 constexpr double Gravity = 21;
 constexpr double FlightDuration = 4.2;
 constexpr double FlightHeight = 52;
+constexpr double RespawnSpeed = 900 / UnitsPerMeter;
+constexpr double RespawnDescentTime = FlightDuration / 2;
+constexpr double RespawnApproach = RespawnSpeed * RespawnDescentTime;
+constexpr double RespawnRunout = RespawnSpeed / GroundFriction;
+constexpr double CourseBehind = 42 + RespawnDistance + RespawnApproach;
+constexpr double RespawnDropBottom = -20;
+constexpr double RespawnHazeStart = -9;
+constexpr double DissolveInterval = 0.1;
+constexpr int DissolveTicks = 10;
 constexpr double MinPlatformY = -1.5;
 constexpr double DeckMargin = 0.04;
+constexpr double FallThreshold = MinPlatformY - DeckMargin;
 
-bool hitsObstacle(const Contact& contact, double feet) {
-    if (!contact.segment) return false;
+const Obstacle* hitObstacle(const Contact& contact, double feet) {
+    if (!contact.segment) return nullptr;
 
     const auto& segment = *contact.segment;
     for (int i = 0; i < segment.obstacleCount; ++i) {
@@ -30,10 +40,14 @@ bool hitsObstacle(const Contact& contact, double feet) {
         if (std::abs(contact.point.lateral - obstacle.lateral) < obstacle.width / 2 + PlayerRadius
             && std::abs(contact.point.along - obstacle.along) < obstacle.depth / 2 + PlayerRadius
             && feet < segment.y + obstacle.height && feet + EyeHeight > segment.y) {
-            return true;
+            return &obstacle;
         }
     }
-    return false;
+    return nullptr;
+}
+
+double flightHeight(double initialHeight, double progress) {
+    return (initialHeight + 4 * FlightHeight * progress) * (1 - progress);
 }
 
 } // namespace
@@ -90,6 +104,21 @@ Course::Course(std::uint32_t seed, MapOptions options, CourseLayout layout)
 void Course::advance(double position) {
     while (!segments_.back().launchPad && segments_.back().end < position + CourseAhead) addSegment();
     while (segments_.size() > 1 && segments_.front().end < position - CourseBehind) segments_.pop_front();
+}
+
+const Segment& Course::respawnDeck(double position) {
+    if (segments_.front().id != 0 && position - RespawnApproach - 2 * RespawnRunout < segments_.front().start) {
+        *this = Course(seed_, options_, layout_);
+    }
+    advance(position);
+    return segmentAt(position);
+}
+
+const Segment& Course::segmentAt(double position) const {
+    const auto next = std::upper_bound(segments_.begin(), segments_.end(), position, [](double at, const Segment& segment) {
+        return at < segment.start;
+    });
+    return next == segments_.begin() ? segments_.front() : *std::prev(next);
 }
 
 void Course::addSegment() {
@@ -180,7 +209,8 @@ double Runner::speed() const {
 }
 
 View Runner::camera(double kick) const {
-    const auto progress = flightProgress();
+    const auto progress = respawn_ && respawn_->phase == Respawn::Phase::Descend
+        ? respawnProgress() : flightProgress();
     const auto flightTilt = progress ? 0.40 * std::sin(2 * Pi * *progress) : 0;
     return {x_, y_ + EyeHeight - kick, z_, yaw_, std::clamp(pitch_ + flightTilt, -1.34, 1.34), skyYawOffset_};
 }
@@ -202,12 +232,105 @@ std::optional<double> Runner::flightProgress() const {
     return flight_->elapsed / FlightDuration;
 }
 
+void Runner::beginRespawn(bool obstacleHit) {
+    using Phase = Respawn::Phase;
+    respawn_.emplace(Respawn{obstacleHit ? Phase::Dissolve : Phase::Drop, obstacleHit});
+    vx_ = vz_ = 0;
+    if (obstacleHit) vy_ = 0;
+    grounded_ = false;
+    coyote_ = 0;
+    chain_ = 0;
+    clearJump();
+}
+
+void Runner::respawnAt(Course& course, double position) {
+    const auto& deck = course.respawnDeck(position);
+    constexpr double clearance = PlayerRadius + DeckMargin;
+    const auto endClearance = position >= deck.end ? clearance + RespawnRunout : clearance;
+    auto along = std::clamp(position - deck.start, clearance, deck.length - endClearance);
+    // Leave room to slow down or jump when the target is inside a barrier or past a deck in a gap.
+    for (int i = deck.obstacleCount - 1; i >= 0; --i) {
+        const auto& obstacle = deck.obstacles[i];
+        const auto depth = obstacle.depth / 2 + clearance;
+        if (std::abs(obstacle.lateral) < obstacle.width / 2 + clearance
+            && std::abs(along - obstacle.along) < depth) {
+            along = std::max(clearance, obstacle.along - depth - RespawnRunout);
+        }
+    }
+
+    y_ = deck.y + flightHeight(0, 0.5);
+    respawn_->phase = Respawn::Phase::Descend;
+    respawn_->elapsed = 0;
+    respawn_->landingHeight = deck.y;
+    respawn_->landingPosition = deck.start + along;
+    const auto heading = moveRespawnAlong(course, respawn_->landingPosition - RespawnApproach);
+    skyYawOffset_ += yaw_ - heading;
+    yaw_ = heading;
+}
+
+double Runner::moveRespawnAlong(const Course& course, double position) {
+    const auto& deck = course.segmentAt(position);
+    const auto along = position - deck.start;
+    const auto [x, z] = deck.relativePoint(0, along);
+    x_ = deck.x + x;
+    z_ = deck.z + z;
+    const auto heading = deck.yaw + deck.turn * along / deck.length;
+    vx_ = RespawnSpeed * std::sin(heading);
+    vz_ = RespawnSpeed * std::cos(heading);
+    position_ = position;
+    bestDistance_ = std::max(0.0, position);
+    return heading;
+}
+
+std::optional<double> Runner::respawnProgress() const {
+    using Phase = Respawn::Phase;
+    if (!respawn_ || respawn_->phase == Phase::Dissolve) return std::nullopt;
+    if (respawn_->phase == Phase::Descend) return 0.5 + respawn_->elapsed / FlightDuration;
+    const auto depth = std::clamp((y_ - RespawnHazeStart) / (RespawnDropBottom - RespawnHazeStart), 0.0, 1.0);
+    return 0.26 + 0.24 * depth;
+}
+
+float Runner::courseDissolve() const {
+    using Phase = Respawn::Phase;
+    if (!respawn_ || !respawn_->obstacleHit || respawn_->phase == Phase::Descend) return 0;
+    if (respawn_->phase == Phase::Drop) return 1;
+    return static_cast<float>(std::floor((respawn_->elapsed + 1e-9) / DissolveInterval) / DissolveTicks);
+}
+
+RunEvent Runner::stepRespawn(const Course& course, double dt) {
+    using Phase = Respawn::Phase;
+    auto& respawn = *respawn_;
+    respawn.elapsed += dt;
+    if (respawn.phase == Phase::Dissolve) {
+        if (respawn.elapsed + 1e-9 >= DissolveInterval * DissolveTicks) respawn.phase = Phase::Drop;
+        return RunEvent::None;
+    }
+    if (respawn.phase == Phase::Drop) {
+        vy_ -= Gravity * dt;
+        y_ += vy_ * dt;
+        return y_ <= RespawnDropBottom ? RunEvent::Respawn : RunEvent::None;
+    }
+
+    const auto remaining = std::max(0.0, RespawnDescentTime - respawn.elapsed);
+    const auto previousHeading = std::atan2(vx_, vz_);
+    const auto heading = moveRespawnAlong(course, respawn.landingPosition - RespawnSpeed * remaining);
+    yaw_ += heading - previousHeading;
+    const auto progress = 1 - remaining / FlightDuration;
+    y_ = respawn.landingHeight + flightHeight(0, progress);
+    if (remaining > 0) return RunEvent::None;
+    respawn_.reset();
+    grounded_ = true;
+    coyote_ = CoyoteTime;
+    still_ = vy_ = 0;
+    return RunEvent::Land;
+}
+
 RunEvent Runner::fly(double dt) {
     auto& flight = *flight_;
     const auto previousTime = flight.elapsed;
     flight.elapsed = std::min(flight.elapsed + dt, FlightDuration);
     const auto progress = flight.elapsed / FlightDuration;
-    y_ = (flight.initialHeight + 4 * FlightHeight * progress) * (1 - progress);
+    y_ = flightHeight(flight.initialHeight, progress);
     jumpBuffer_ = std::max(0.0, jumpBuffer_ - dt);
 
     const bool midpoint = previousTime < FlightDuration / 2 && flight.elapsed >= FlightDuration / 2;
@@ -218,7 +341,7 @@ RunEvent Runner::fly(double dt) {
         vx_ = x_ = 0;
         yaw_ -= heading;
         skyYawOffset_ += heading;
-        bestDistance_ = 0;
+        position_ = bestDistance_ = 0;
     }
     if (progress >= 0.5) {
         z_ = (flight.elapsed - FlightDuration) * vz_;
@@ -237,6 +360,7 @@ RunEvent Runner::fly(double dt) {
 }
 
 RunEvent Runner::step(Course& course, double dt, double forward, double strafe, bool heldJump) {
+    if (respawn_) return stepRespawn(course, dt);
     if (flight_) return fly(dt);
 
     const bool wasGrounded = grounded_;
@@ -305,19 +429,22 @@ RunEvent Runner::step(Course& course, double dt, double forward, double strafe, 
         }
     }
 
-    const bool obstacleHit = hitsObstacle(contact, y_);
     if (surface && surface->launchPad && y_ >= surface->y - DeckMargin) {
-        bestDistance_ = TourStageLength;
+        position_ = bestDistance_ = TourStageLength;
         return RunEvent::LaunchPad;
     }
-    if (contact.overTrack && y_ >= MinPlatformY) {
-        const auto distance = contact.segment->launchPad ? TourStageLength
+    const bool onCourse = contact.overTrack && y_ >= MinPlatformY;
+    if (onCourse) {
+        position_ = contact.segment->launchPad ? TourStageLength
             : std::min(contact.segment->end, contact.segment->start + contact.point.along);
-        bestDistance_ = std::max(bestDistance_, distance);
-        course.advance(bestDistance_);
+        bestDistance_ = std::max(bestDistance_, position_);
     }
-    if (obstacleHit) return RunEvent::Obstacle;
-    if (y_ < -9) return RunEvent::Fall;
+    if (const auto* obstacle = hitObstacle(contact, y_)) {
+        position_ = contact.segment->start + obstacle->along;
+        return RunEvent::Obstacle;
+    }
+    if (onCourse) course.advance(bestDistance_);
+    if (y_ < FallThreshold) return RunEvent::Fall;
     if (jumping) return RunEvent::Jump;
     if (grounded_ && !wasGrounded) return RunEvent::Land;
     return RunEvent::None;
