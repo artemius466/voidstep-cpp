@@ -24,9 +24,19 @@ constexpr Color Muted{182, 189, 166, 255};
 constexpr Color Paper{239, 241, 228, 255};
 constexpr Color Acid{219, 239, 105, 255};
 constexpr Color Shadow{8, 12, 7, 255};
+constexpr std::array TourThemes{Theme::Acid, Theme::Panelka, Theme::Aztec, Theme::Neon};
+constexpr int TourLength = TourStageLength * static_cast<int>(TourThemes.size());
 
 enum class Screen { Main, Play, Singleplayer, FreeRoam, Running, Paused, Finished };
-enum class Action { None, Play, Singleplayer, FreeRoam, Main, Back, Start, Resume, Restart, Settings, Done, Quit };
+enum class Action { None, Play, Singleplayer, FreeRoam, Main, Back, Start, StartTour, Resume, Restart, Settings, Done, Quit };
+enum class GameMode { FreeRoam, WorldTour };
+
+const char* themeName(Theme theme) { return ThemeNames[static_cast<int>(theme)]; }
+
+float smoothRamp(double start, double end, double value) {
+    const auto t = std::clamp((value - start) / (end - start), 0.0, 1.0);
+    return static_cast<float>(t * t * (3 - 2 * t));
+}
 
 Font loadFont(const char* name, int size) {
     const auto path = (std::filesystem::path(GetApplicationDirectory()) / "assets" / name).string();
@@ -48,6 +58,13 @@ public:
     void focus(int index) {
         focus_ = index;
         dragging_ = false;
+        dropdownOpen_ = false;
+    }
+
+    bool dismissDropdown() {
+        if (!dropdownOpen_) return false;
+        dropdownOpen_ = false;
+        return true;
     }
 
     void begin(int count) {
@@ -58,11 +75,12 @@ public:
         clickable_ = false;
         enter_ = IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER) || IsKeyPressed(KEY_SPACE);
         if (IsKeyPressed(KEY_TAB)) {
+            dismissDropdown();
             const bool reverse = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
             moveFocus(reverse ? -1 : 1);
-        } else if (IsKeyPressed(KEY_UP)) {
+        } else if (!dropdownOpen_ && IsKeyPressed(KEY_UP)) {
             moveFocus(-1);
-        } else if (IsKeyPressed(KEY_DOWN)) {
+        } else if (!dropdownOpen_ && IsKeyPressed(KEY_DOWN)) {
             moveFocus(1);
         }
     }
@@ -129,6 +147,61 @@ public:
         return interaction.pressed;
     }
 
+    void themeDropdown(Rectangle box, Theme value) {
+        const auto interaction = interact(box, true);
+        if (interaction.clicked || (!dropdownOpen_ && interaction.pressed)) {
+            dropdownOpen_ = !dropdownOpen_;
+            dropdownSelection_ = static_cast<int>(value);
+            enter_ = false;
+        }
+        DrawRectangleRec(box, interaction.hovered ? Color{42, 53, 34, 255} : Color{32, 39, 28, 249});
+        DrawRectangleLinesEx(box, 1, interaction.focused ? Acid : Line);
+        const float right = box.x + box.width - 18, center = box.y + box.height / 2;
+        label("Level theme", box.x + 12, center - 7.5f, 15);
+        const auto* name = themeName(value);
+        label(name, right - 16 - width(name, 15), center - 7.5f, 15, Acid);
+        const float direction = dropdownOpen_ ? -1 : 1;
+        DrawLineEx({right - 5, center - 2 * direction}, {right, center + 3 * direction}, 1.5f, Acid);
+        DrawLineEx({right + 5, center - 2 * direction}, {right, center + 3 * direction}, 1.5f, Acid);
+    }
+
+    bool themeChoices(Rectangle box, Theme& value) {
+        if (!dropdownOpen_) return false;
+        constexpr int count = static_cast<int>(ThemeNames.size());
+        constexpr float rowHeight = 32;
+        const Rectangle popup{box.x, box.y + box.height + 2, box.width, rowHeight * count};
+        if (click_ && !CheckCollisionPointRec(mouse_, popup) && !CheckCollisionPointRec(mouse_, box)) {
+            dismissDropdown();
+            return false;
+        }
+        dropdownSelection_ += IsKeyPressed(KEY_DOWN) || IsKeyPressedRepeat(KEY_DOWN);
+        dropdownSelection_ -= IsKeyPressed(KEY_UP) || IsKeyPressedRepeat(KEY_UP);
+        dropdownSelection_ = (dropdownSelection_ + count) % count;
+        DrawRectangleRec({popup.x + 3, popup.y + 3, popup.width, popup.height}, Shadow);
+        DrawRectangleRec(popup, Panel);
+        int choice = enter_ ? dropdownSelection_ : -1;
+        for (int i = 0; i < count; ++i) {
+            const Rectangle row{popup.x + 1, popup.y + i * rowHeight, popup.width - 2, rowHeight};
+            const bool hovered = CheckCollisionPointRec(mouse_, row);
+            if (hovered) {
+                clickable_ = true;
+                if (click_) choice = i;
+            }
+            if (hovered || i == dropdownSelection_) DrawRectangleRec(row, Color{42, 53, 34, 255});
+            if (i == dropdownSelection_) DrawRectangleRec({row.x, row.y, 2, row.height}, Acid);
+            const bool selected = i == static_cast<int>(value);
+            label(ThemeNames[i], row.x + 12, row.y + 8, 15, selected ? Acid : Paper);
+            if (selected) DrawRectangleRec({row.x + row.width - 21, row.y + 13, 6, 6}, Acid);
+        }
+        DrawRectangleLinesEx(popup, 1, Acid);
+        if (choice < 0) return false;
+        dismissDropdown();
+        const auto next = static_cast<Theme>(choice);
+        const bool changed = value != next;
+        value = next;
+        return changed;
+    }
+
     bool slider(Rectangle box, int& value, int min, int max) {
         const int previous = value;
         const auto interaction = interact(box);
@@ -162,20 +235,23 @@ private:
 
     void moveFocus(int direction) { focus_ = (focus_ + direction + count_) % count_; }
 
-    Item interact(Rectangle box) {
+    Item interact(Rectangle box, bool dropdown = false) {
         const int index = item_++;
-        const bool hovered = CheckCollisionPointRec(mouse_, box);
+        const bool active = !dropdownOpen_ || dropdown;
+        const bool hovered = active && CheckCollisionPointRec(mouse_, box);
         const bool clicked = hovered && click_;
         if (hovered) clickable_ = true;
         if (clicked) focus_ = index;
         const bool focused = focus_ == index;
-        return {hovered, focused, clicked, clicked || (focused && enter_)};
+        return {hovered, focused, clicked, clicked || (active && focused && enter_)};
     }
 
     Font mono_, title_;
     Vector2 mouse_{};
     int focus_ = 0, item_ = 0, count_ = 0;
     bool click_ = false, enter_ = false, clickable_ = false, dragging_ = false;
+    bool dropdownOpen_ = false;
+    int dropdownSelection_ = 0;
 };
 
 class SoundBank {
@@ -184,6 +260,7 @@ public:
         InitAudioDevice();
         if (!IsAudioDeviceReady()) return;
         start_ = tone(143, 285, 0.11, 0.035);
+        launch_ = tone(76, 370, 0.64, 0.032, true);
         land_ = tone(82, 38, 0.09, 0.043);
         end_ = tone(143, 31, 0.34, 0.048);
         for (std::size_t i = 0; i < jumps_.size(); ++i) {
@@ -197,6 +274,7 @@ public:
         UnloadSound(end_);
         UnloadSound(land_);
         UnloadSound(start_);
+        UnloadSound(launch_);
         CloseAudioDevice();
     }
 
@@ -205,6 +283,7 @@ public:
     void event(RunEvent event, int chain) const {
         if (event == RunEvent::Jump) play(jumps_[std::clamp(chain, 1, 14) - 1]);
         else if (event == RunEvent::Land) play(land_);
+        else if (event == RunEvent::LaunchPad) play(launch_);
         else if (event == RunEvent::Fall || event == RunEvent::Obstacle) play(end_);
     }
 
@@ -228,7 +307,7 @@ private:
         return LoadSoundFromWave({static_cast<unsigned int>(pcm.size()), rate, 16, 1, pcm.data()});
     }
 
-    Sound start_{}, land_{}, end_{};
+    Sound start_{}, launch_{}, land_{}, end_{};
     std::array<Sound, 14> jumps_{};
 };
 
@@ -239,9 +318,12 @@ public:
             update(std::min(0.07, static_cast<double>(GetFrameTime())));
             BeginDrawing();
             if (isMenu()) {
-                renderer_.draw(preview_, previewCamera(preview_, previewTime_), prefs_.fov, prefs_.lowRes);
+                const auto theme = screen_ == Screen::FreeRoam ? prefs_.theme : Theme::Acid;
+                renderer_.draw(preview_, previewCamera(preview_, previewTime_), prefs_.fov, prefs_.lowRes, theme);
             } else {
-                renderer_.draw(*course_, runner_.camera(cameraKick_), prefs_.fov, prefs_.lowRes);
+                const auto theme = isTour() ? TourThemes[tourStage_] : prefs_.theme;
+                renderer_.draw(*course_, runner_.camera(cameraKick_), prefs_.fov, prefs_.lowRes,
+                               theme, flightAtmosphere());
             }
 
             auto action = Action::None;
@@ -257,20 +339,36 @@ public:
 
 private:
     bool isMenu() const { return screen_ <= Screen::FreeRoam; }
+    bool isTour() const { return mode_ == GameMode::WorldTour; }
+
+    int distance() const {
+        return (isTour() ? static_cast<int>(tourStage_) * TourStageLength : 0)
+            + static_cast<int>(runner_.bestDistance());
+    }
+
+    int& record() { return isTour() ? prefs_.tourBest : prefs_.best[recordIndex_]; }
+
+    std::optional<AtmosphereBlend> flightAtmosphere() const {
+        const auto progress = runner_.flightProgress();
+        if (!progress) return std::nullopt;
+        const auto from = *progress >= 0.5 ? tourStage_ - 1 : tourStage_;
+        const float amount = smoothRamp(0.10, 0.50, *progress);
+        const float haze = smoothRamp(0.26, 0.48, *progress) * (1 - smoothRamp(0.54, 0.74, *progress));
+        return AtmosphereBlend{TourThemes[from], TourThemes[from + 1], amount, haze};
+    }
 
     void setScreen(Screen screen) {
         screen_ = screen;
-        if (screen == Screen::FreeRoam) ui_.focus(4);
+        if (screen == Screen::FreeRoam) ui_.focus(5);
         else if (screen == Screen::Play || screen == Screen::Singleplayer) ui_.focus(1);
         else ui_.focus(0);
     }
 
     void keepRecord() {
         if (!course_) return;
-        const int current = static_cast<int>(runner_.bestDistance());
-        auto& record = prefs_.best[recordIndex_];
-        if (current > record) {
-            record = current;
+        const int current = distance();
+        if (current > record()) {
+            record() = current;
             prefs_.save();
         }
     }
@@ -284,10 +382,13 @@ private:
         if (prefs_.sound) sounds_.start();
     }
 
-    void newRun() {
+    void newRun(GameMode mode) {
         keepRecord();
         renderer_.clearCourse();
-        course_.emplace(seeds_(), prefs_.map);
+        mode_ = mode;
+        tourStage_ = 0;
+        if (isTour()) course_.emplace(seeds_(), CourseLayout::TourStage);
+        else course_.emplace(seeds_(), prefs_.map);
         recordIndex_ = prefs_.map.recordIndex();
         runner_ = Runner{};
         cameraKick_ = 0;
@@ -317,8 +418,9 @@ private:
                 else if (screen_ == Screen::Singleplayer) setScreen(Screen::Play);
                 else if (screen_ == Screen::Play) setScreen(Screen::Main);
                 break;
-            case Action::Start:
-            case Action::Restart: newRun(); break;
+            case Action::Start: newRun(GameMode::FreeRoam); break;
+            case Action::StartTour: newRun(GameMode::WorldTour); break;
+            case Action::Restart: newRun(mode_); break;
             case Action::Resume: resume(); break;
             case Action::Settings:
                 settings_ = true;
@@ -341,7 +443,7 @@ private:
         }
         if (isMenu()) {
             previewTime_ += dt;
-            if (IsKeyPressed(KEY_ESCAPE)) perform(Action::Back);
+            if (IsKeyPressed(KEY_ESCAPE) && !ui_.dismissDropdown()) perform(Action::Back);
             return;
         }
         if (screen_ == Screen::Running && (IsKeyPressed(KEY_ESCAPE) || !IsWindowFocused())) {
@@ -349,7 +451,7 @@ private:
             return;
         }
         if (IsKeyPressed(KEY_R) && IsWindowFocused()) {
-            newRun();
+            newRun(mode_);
             return;
         }
         if (screen_ != Screen::Running) return;
@@ -371,6 +473,17 @@ private:
             if (event == RunEvent::Obstacle || event == RunEvent::Fall) {
                 endReason_ = event == RunEvent::Fall ? "MISSED A LANDING" : "OBSTACLE HIT";
                 leaveRun(Screen::Finished);
+            } else if (event == RunEvent::LaunchPad) {
+                if (tourStage_ + 1 < TourThemes.size()) {
+                    runner_.launch();
+                } else {
+                    endReason_ = "TOUR COMPLETE";
+                    leaveRun(Screen::Finished);
+                }
+            } else if (event == RunEvent::NextStage) {
+                ++tourStage_;
+                renderer_.clearCourse();
+                course_.emplace(seeds_(), CourseLayout::TourStage);
             } else if (event == RunEvent::Land) {
                 cameraKick_ = 0.07 + std::min(1.0, runner_.speed() / (StartSpeed * 2)) * 0.055;
             }
@@ -383,9 +496,9 @@ private:
         const float width = static_cast<float>(GetScreenWidth());
         const float center = width / 2;
         const float middle = GetScreenHeight() / 2.0f;
-        const int distance = static_cast<int>(runner_.bestDistance());
+        const int traveled = distance();
         const int speed = static_cast<int>(std::round(runner_.speed() * UnitsPerMeter));
-        const int best = std::max(prefs_.best[recordIndex_], distance);
+        const int best = std::max(isTour() ? prefs_.tourBest : prefs_.best[recordIndex_], traveled);
 
         const auto stat = [&](const char* caption, int value, const char* units, float anchor,
                               float alignment, Color tint) {
@@ -399,11 +512,21 @@ private:
             ui_.label(number, start, 36, 29, tint);
             ui_.label(units, start + largeWidth, 50, 11, Muted);
         };
-        stat("DISTANCE", distance, " M", 22, 0, Paper);
+        stat("DISTANCE", traveled, " M", 22, 0, Paper);
         stat("SPEED", speed, " UPS", center, 0.5f, Acid);
         stat("PERSONAL BEST", best, " M", width - 22, 1, Paper);
         const auto* chain = TextFormat("HOP CHAIN %02d", runner_.chain());
         ui_.label(chain, center - ui_.width(chain, 11) / 2, 73, 11, Muted);
+        if (isTour()) {
+            const auto blend = flightAtmosphere();
+            const auto* stage = blend ? TextFormat("%s  >  %s", themeName(blend->from), themeName(blend->to))
+                : TextFormat("%s  %d/%d  |  %d/%d M", themeName(TourThemes[tourStage_]),
+                             static_cast<int>(tourStage_ + 1), static_cast<int>(TourThemes.size()),
+                             static_cast<int>(runner_.bestDistance()), TourStageLength);
+            const auto x = center - ui_.width(stage, 12) / 2;
+            ui_.label(stage, x + 1, 93, 12, Shadow);
+            ui_.label(stage, x, 92, 12, Paper);
+        }
 
         DrawRectangleRec({center - 7, middle - 1, 14, 3}, Fade(Ink, 0.8f));
         DrawRectangleRec({center - 1, middle - 7, 3, 14}, Fade(Ink, 0.8f));
@@ -438,26 +561,32 @@ private:
             }
             case Screen::Play:
             case Screen::Singleplayer: {
-                ui_.begin(2);
                 const bool play = screen_ == Screen::Play;
+                ui_.begin(play ? 2 : 3);
                 if (back(center - 125)) action = Action::Back;
                 ui_.heading(play ? "PLAY" : "SINGLEPLAYER", x, center - 87, 54);
                 if (button(center - 12, play ? "Singleplayer" : "Free roam", true)) {
                     action = play ? Action::Singleplayer : Action::FreeRoam;
                 }
-                button(center + 46, play ? "Multiplayer" : "Levels", false, true);
+                if (button(center + 46, play ? "Multiplayer" : "World Tour", false, play)) {
+                    action = Action::StartTour;
+                }
                 break;
             }
             case Screen::FreeRoam: {
-                ui_.begin(5);
-                if (back(center - 170)) action = Action::Back;
-                ui_.heading("FREE ROAM", x, center - 134, 54);
-                ui_.label("Map generation", x, center - 59, 14, Muted);
-                bool changed = ui_.toggle({x, center - 32, buttonWidth, 43}, "Obstacles", prefs_.map.obstacles);
-                changed |= ui_.toggle({x, center + 11, buttonWidth, 43}, "Bends", prefs_.map.bends);
-                changed |= ui_.toggle({x, center + 54, buttonWidth, 43}, "Gaps", prefs_.map.gaps);
+                ui_.begin(6);
+                const float top = center - 190;
+                const Rectangle themeBox{x, top + 91, buttonWidth, 43};
+                if (back(top)) action = Action::Back;
+                ui_.heading("FREE ROAM", x, top + 29, 54);
+                ui_.themeDropdown(themeBox, prefs_.theme);
+                ui_.label("Map generation", x, top + 151, 14, Muted);
+                bool changed = ui_.toggle({x, top + 175, buttonWidth, 43}, "Obstacles", prefs_.map.obstacles);
+                changed |= ui_.toggle({x, top + 218, buttonWidth, 43}, "Bends", prefs_.map.bends);
+                changed |= ui_.toggle({x, top + 261, buttonWidth, 43}, "Gaps", prefs_.map.gaps);
+                if (button(top + 321, "Start run", true)) action = Action::Start;
+                changed |= ui_.themeChoices(themeBox, prefs_.theme);
                 if (changed) prefs_.save();
-                if (button(center + 114, "Start run", true)) action = Action::Start;
                 break;
             }
             case Screen::Paused:
@@ -467,10 +596,12 @@ private:
                 ui_.heading(paused ? "PAUSED" : endReason_, x, center - 131, 54);
                 if (!paused) {
                     ui_.label(TextFormat("%d m traveled   |   Longest chain %d",
-                                         static_cast<int>(runner_.bestDistance()), runner_.longestChain()),
+                                         distance(), runner_.longestChain()),
                               x, center - 65, 14, Muted);
                 }
-                if (button(center - 35, paused ? "Resume" : "Try again", true)) {
+                const bool completedTour = isTour() && distance() == TourLength;
+                const auto* primaryLabel = paused ? "Resume" : completedTour ? "Run again" : "Try again";
+                if (button(center - 35, primaryLabel, true)) {
                     action = paused ? Action::Resume : Action::Restart;
                 }
                 if (button(center + 23, "Settings")) action = Action::Settings;
@@ -542,9 +673,11 @@ private:
     Runner runner_;
     std::mt19937 seeds_{std::random_device{}()};
     Screen screen_ = Screen::Main;
+    GameMode mode_ = GameMode::FreeRoam;
     const char* endReason_ = "";
     double previewTime_ = 0, accumulator_ = 0, cameraKick_ = 0;
     int recordIndex_ = 0;
+    std::size_t tourStage_ = 0;
     bool settings_ = false, controls_ = false, ignoreMouse_ = false, quit_ = false;
 };
 

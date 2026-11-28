@@ -50,6 +50,10 @@ Preferences::Preferences() : path_(savePath()) {
         else if (key == "obstacles") map.obstacles = value != 0;
         else if (key == "bends") map.bends = value != 0;
         else if (key == "gaps") map.gaps = value != 0;
+        else if (key == "tourBest") tourBest = std::max(0, value);
+        else if (key == "theme" && value >= 0 && value < static_cast<int>(ThemeNames.size())) {
+            theme = static_cast<Theme>(value);
+        }
         else if (key == "best" && value >= 0 && value < static_cast<int>(best.size())) {
             int record = 0;
             if (entry >> record) best[value] = std::max(0, record);
@@ -70,7 +74,9 @@ void Preferences::save() const {
          << "sound " << sound << '\n'
          << "obstacles " << map.obstacles << '\n'
          << "bends " << map.bends << '\n'
-         << "gaps " << map.gaps << '\n';
+         << "gaps " << map.gaps << '\n'
+         << "theme " << static_cast<int>(theme) << '\n'
+         << "tourBest " << tourBest << '\n';
     for (std::size_t i = 0; i < best.size(); ++i) file << "best " << i << ' ' << best[i] << '\n';
     file.close();
     if (file) fs::rename(temporary, path_, ec);

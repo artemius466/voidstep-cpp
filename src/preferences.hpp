@@ -1,6 +1,7 @@
 #pragma once
 
 #include "course.hpp"
+#include "theme.hpp"
 
 #include <array>
 #include <filesystem>
@@ -19,7 +20,9 @@ struct Preferences {
     bool lowRes = false;
     bool sound = true;
     MapOptions map;
+    Theme theme = Theme::Acid;
     std::array<int, 8> best{};
+    int tourBest = 0;
 
 private:
     std::filesystem::path path_;

@@ -16,9 +16,10 @@ constexpr double GroundFriction = 4;
 constexpr double StopSpeed = 100 / UnitsPerMeter;
 constexpr double JumpSpeed = 9.25;
 constexpr double Gravity = 21;
+constexpr double FlightDuration = 4.2;
+constexpr double FlightHeight = 52;
 constexpr double MinPlatformY = -1.5;
 constexpr double DeckMargin = 0.04;
-constexpr double MaxHeading = 55 * Pi / 180;
 
 bool hitsObstacle(const Contact& contact, double feet) {
     if (!contact.segment) return false;
@@ -75,14 +76,20 @@ TrackPoint Segment::localPoint(double worldX, double worldZ) const {
 }
 
 Course::Course(std::uint32_t seed, MapOptions options)
-    : seed_(seed), options_(options), random_(seed) {
+    : Course(seed, options, CourseLayout::Endless) {}
+
+Course::Course(std::uint32_t seed, CourseLayout layout)
+    : Course(seed, {}, layout) {}
+
+Course::Course(std::uint32_t seed, MapOptions options, CourseLayout layout)
+    : seed_(seed), options_(options), layout_(layout), random_(seed) {
     segments_.emplace_back(0, 0, -7, 0, 0, -7, 9, 24);
     advance(0);
 }
 
 void Course::advance(double position) {
-    while (segments_.back().end < position + CourseAhead) addSegment();
-    while (segments_.front().end < position - CourseBehind) segments_.pop_front();
+    while (!segments_.back().launchPad && segments_.back().end < position + CourseAhead) addSegment();
+    while (segments_.size() > 1 && segments_.front().end < position - CourseBehind) segments_.pop_front();
 }
 
 void Course::addSegment() {
@@ -90,12 +97,22 @@ void Course::addSegment() {
     const int id = previous.id + 1;
     const auto difficulty = std::min(1.0, id / 29.0);
     const auto yaw = previous.yaw + previous.turn;
+    const auto [endX, endZ] = previous.relativePoint(0, previous.length);
+    const bool tour = layout_ == CourseLayout::TourStage;
+    if (tour && previous.end == TourStageLength) {
+        auto& pad = segments_.emplace_back(id, previous.x + endX, previous.z + endZ, yaw, previous.y,
+                                           TourStageLength, 16, 18);
+        pad.launchPad = true;
+        return;
+    }
+    const bool obstacles = tour ? previous.end >= TourPartLength : options_.obstacles;
+    const bool gaps = tour ? previous.end >= 2 * TourPartLength : options_.gaps;
     double turn = 0;
     if (options_.bends && straightsUntilTurn_ == 0) {
         const auto angle = (id == 2 ? 46 : 34 + random_.next() * (18 + 12 * difficulty)) * Pi / 180;
         turn = (id == 2 || random_.next() < 0.5) ? angle : -angle;
-        if (std::abs(yaw + turn) > MaxHeading) turn = -turn;
-        turn = std::clamp(yaw + turn, -MaxHeading, MaxHeading) - yaw;
+        if (std::abs(yaw + turn) > MaxCourseHeading) turn = -turn;
+        turn = std::clamp(yaw + turn, -MaxCourseHeading, MaxCourseHeading) - yaw;
         straightsUntilTurn_ = 1 + static_cast<int>(random_.next() * 3);
     } else if (options_.bends) {
         --straightsUntilTurn_;
@@ -105,21 +122,25 @@ void Course::addSegment() {
     const bool joined = turn != 0 || previous.turn != 0;
     const auto width = joined ? previous.width : 8.3 - difficulty * 1.5 + random_.next() * 0.9;
     double gap = 0;
-    if (!joined && options_.gaps) {
+    if (!joined && gaps) {
         gap = id == 1 ? 2.8 : 2.25 + random_.next() * (2 + difficulty * 1.1);
     }
-    const auto [endX, endZ] = previous.relativePoint(0, previous.length);
     const auto x = previous.x + endX + std::sin(yaw) * gap;
     const auto z = previous.z + endZ + std::cos(yaw) * gap;
-    const auto length = turn != 0 ? 17.5 + random_.next() * 5.5 : 12.5 + random_.next() * 8.5;
+    auto length = turn != 0 ? 17.5 + random_.next() * 5.5 : 12.5 + random_.next() * 8.5;
+    const auto start = previous.end + gap;
+    const auto boundary = gaps ? TourStageLength : obstacles ? 2 * TourPartLength : TourPartLength;
+    // Extend the last segment of a part when a gap and another full deck would leave too little room.
+    const bool endsPart = tour && length + 18 >= boundary - start;
+    if (endsPart) length = boundary - start;
     const auto y = gap == 0 ? previous.y
         : std::clamp(previous.y + (random_.next() - 0.5) * (0.65 + difficulty * 1.05),
                      MinPlatformY, 1.7);
-    auto& segment = segments_.emplace_back(id, x, z, yaw, y, previous.end + gap,
-                                          width, length, gap, turn);
+    auto& segment = segments_.emplace_back(id, x, z, yaw, y, start, width, length, gap, turn);
+    if (endsPart) segment.end = boundary;
 
     // Leave bends open so the player can choose a line through them.
-    if (!options_.obstacles || turn != 0) return;
+    if (!obstacles || turn != 0) return;
     if (id == 1) {
         segment.obstacles[segment.obstacleCount++] = {-width * 0.29, 6.7, 2.15, 1.5, 1.45};
     } else if (id % 6 == 0) {
@@ -159,7 +180,9 @@ double Runner::speed() const {
 }
 
 View Runner::camera(double kick) const {
-    return {x_, y_ + EyeHeight - kick, z_, yaw_, pitch_};
+    const auto progress = flightProgress();
+    const auto flightTilt = progress ? 0.40 * std::sin(2 * Pi * *progress) : 0;
+    return {x_, y_ + EyeHeight - kick, z_, yaw_, std::clamp(pitch_ + flightTilt, -1.34, 1.34), skyYawOffset_};
 }
 
 void Runner::look(double horizontal, double vertical) {
@@ -167,7 +190,55 @@ void Runner::look(double horizontal, double vertical) {
     pitch_ = std::clamp(pitch_ - vertical, -1.34, 1.34);
 }
 
+void Runner::launch() {
+    flight_.emplace(y_);
+    grounded_ = false;
+    coyote_ = 0;
+    clearJump();
+}
+
+std::optional<double> Runner::flightProgress() const {
+    if (!flight_) return std::nullopt;
+    return flight_->elapsed / FlightDuration;
+}
+
+RunEvent Runner::fly(double dt) {
+    auto& flight = *flight_;
+    const auto previousTime = flight.elapsed;
+    flight.elapsed = std::min(flight.elapsed + dt, FlightDuration);
+    const auto progress = flight.elapsed / FlightDuration;
+    y_ = (flight.initialHeight + 4 * FlightHeight * progress) * (1 - progress);
+    jumpBuffer_ = std::max(0.0, jumpBuffer_ - dt);
+
+    const bool midpoint = previousTime < FlightDuration / 2 && flight.elapsed >= FlightDuration / 2;
+    if (midpoint) {
+        // Align the new road with the incoming velocity and keep the view aimed in the same direction.
+        const auto heading = std::atan2(vx_, vz_);
+        vz_ = speed();
+        vx_ = x_ = 0;
+        yaw_ -= heading;
+        skyYawOffset_ += heading;
+        bestDistance_ = 0;
+    }
+    if (progress >= 0.5) {
+        z_ = (flight.elapsed - FlightDuration) * vz_;
+    } else {
+        x_ += vx_ * dt;
+        z_ += vz_ * dt;
+    }
+    if (progress == 1) {
+        flight_.reset();
+        grounded_ = true;
+        coyote_ = CoyoteTime;
+        still_ = vy_ = 0;
+        return RunEvent::Land;
+    }
+    return midpoint ? RunEvent::NextStage : RunEvent::None;
+}
+
 RunEvent Runner::step(Course& course, double dt, double forward, double strafe, bool heldJump) {
+    if (flight_) return fly(dt);
+
     const bool wasGrounded = grounded_;
     const bool canJump = wasGrounded || coyote_ > 0;
     const bool jumping = canJump && (heldJump || jumpBuffer_ > 0);
@@ -235,9 +306,14 @@ RunEvent Runner::step(Course& course, double dt, double forward, double strafe, 
     }
 
     const bool obstacleHit = hitsObstacle(contact, y_);
+    if (surface && surface->launchPad && y_ >= surface->y - DeckMargin) {
+        bestDistance_ = TourStageLength;
+        return RunEvent::LaunchPad;
+    }
     if (contact.overTrack && y_ >= MinPlatformY) {
-        bestDistance_ = std::max(bestDistance_,
-                                 std::min(contact.segment->end, contact.segment->start + contact.point.along));
+        const auto distance = contact.segment->launchPad ? TourStageLength
+            : std::min(contact.segment->end, contact.segment->start + contact.point.along);
+        bestDistance_ = std::max(bestDistance_, distance);
         course.advance(bestDistance_);
     }
     if (obstacleHit) return RunEvent::Obstacle;
